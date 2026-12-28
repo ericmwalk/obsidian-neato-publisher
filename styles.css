@@ -1,0 +1,71 @@
+.neato-modal .modal-content {
+  max-height: 80vh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-bottom: 1rem;
+}
+
+/* Room for the keyboard on phones */
+@media (max-width: 600px) {
+  .neato-modal .modal-content {
+    padding-bottom: calc(6rem + env(safe-area-inset-bottom));
+  }
+}
+
+.neato-textarea {
+  width: 100%;
+  padding: 0.5em;
+  line-height: 1.4;
+  resize: vertical;
+}
+
+.neato-mastodon-text {
+  min-height: 8em;
+}
+
+.neato-mastodon-counter {
+  text-align: right;
+  font-size: 0.85em;
+  color: var(--text-muted);
+  margin: 0.25rem 0 0.75rem;
+}
+
+.neato-mastodon-counter.is-over {
+  color: var(--text-error);
+  font-weight: 600;
+}
+
+.neato-mastodon-images {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(100px, 1fr));
+  gap: 0.5rem;
+  margin-bottom: 0.75rem;
+}
+
+.neato-mastodon-image {
+  position: relative;
+  display: block;
+  cursor: pointer;
+}
+
+.neato-mastodon-image input {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+}
+
+.neato-mastodon-image img {
+  width: 100%;
+  aspect-ratio: 1;
+  object-fit: cover;
+  border-radius: 6px;
+}
+
+.neato-mastodon-image input:not(:checked) ~ img {
+  opacity: 0.4;
+}
+
+.neato-mastodon-noalt {
+  font-size: 0.75em;
+  color: var(--text-warning);
+}

@@ -1,0 +1,19 @@
+{
+  "name": "obsidian-neato-publisher",
+  "version": "0.1.4",
+  "description": "Publish notes to a Neato site from Obsidian.",
+  "main": "main.js",
+  "scripts": {
+    "dev": "node esbuild.config.mjs",
+    "build": "tsc --noEmit --skipLibCheck && node esbuild.config.mjs production"
+  },
+  "author": "Eric Walker",
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^20.19.24",
+    "esbuild": "^0.21.5",
+    "obsidian": "^1.13.1",
+    "tslib": "^2.4.0",
+    "typescript": "^5.9.3"
+  }
+}

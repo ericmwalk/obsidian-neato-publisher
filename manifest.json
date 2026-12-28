@@ -1,0 +1,10 @@
+{
+  "id": "neato-publisher",
+  "name": "Neato Publisher",
+  "version": "0.1.4",
+  "minAppVersion": "1.6.6",
+  "description": "Publish and update posts and pages on your Neato site from your notes, and share them to Mastodon.",
+  "author": "Eric Walker",
+  "authorUrl": "https://runs.lol",
+  "isDesktopOnly": false
+}

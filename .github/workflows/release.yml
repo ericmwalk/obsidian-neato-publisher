@@ -1,0 +1,71 @@
+name: Release Obsidian plugin
+
+on:
+  push:
+    tags:
+      - "*"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Use Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20.x"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check the tag matches manifest.json and versions.json
+        run: |
+          tag="${GITHUB_REF#refs/tags/}"
+          version=$(jq -r .version manifest.json)
+          minAppVersion=$(jq -r .minAppVersion manifest.json)
+          if [ "$tag" != "$version" ]; then
+            echo "::error::Tag $tag does not match manifest.json version $version. Bump manifest.json and versions.json on dev before tagging."
+            exit 1
+          fi
+          if [ "$(jq -r --arg v "$version" '.[$v] // empty' versions.json)" != "$minAppVersion" ]; then
+            echo "::error::versions.json needs \"$version\": \"$minAppVersion\". Add it on dev before tagging."
+            exit 1
+          fi
+          echo "Releasing $version (minAppVersion $minAppVersion)"
+
+      - name: Build plugin
+        run: npm run build
+
+      # Signed record that these files were built from this repo at this tag.
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            main.js
+            manifest.json
+            styles.css
+
+      # Release notes come from the annotated tag's message
+      # (git tag -a 1.2.8 -m "notes..."). A plain tag gets GitHub's generated notes.
+      - name: Create GitHub release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="${GITHUB_REF#refs/tags/}"
+          # actions/checkout turns annotated tags into plain ones; fetch the real tag back.
+          git fetch --force origin "refs/tags/$tag:refs/tags/$tag"
+          if [ "$(git cat-file -t "$tag")" = "tag" ]; then
+            git tag -l --format='%(contents)' "$tag" > release-notes.md
+            notes_args=(--notes-file release-notes.md)
+          else
+            notes_args=(--generate-notes)
+          fi
+          gh release create "$tag" --title="$tag" --latest "${notes_args[@]}" main.js manifest.json styles.css
