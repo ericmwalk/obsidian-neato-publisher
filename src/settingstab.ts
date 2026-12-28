@@ -1,4 +1,4 @@
-import { App, Notice, PluginSettingTab, Setting } from "obsidian";
+import { App, normalizePath, Notice, PluginSettingTab, Setting } from "obsidian";
 import { errorMessage } from "./errors";
 import type NeatoPublisherPlugin from "./main";
 import { MastodonMode, MastodonVisibility, NeatoSettings } from "./types";
@@ -59,6 +59,46 @@ export class NeatoSettingTab extends PluginSettingTab {
       .setName("Keep nested tags in Obsidian")
       .setDesc("Tags like Dogs/Lainey stay in your notes and aren't sent to Neato")
       .addToggle((toggle) => toggle.setValue(settings.skipNestedTags).onChange((value) => this.save("skipNestedTags", value)));
+
+    new Setting(containerEl).setName("Your notes").setHeading();
+
+    new Setting(containerEl)
+      .setName("Rename notes after publishing")
+      .setDesc("Uses the date and the end of the post's address, like 2026-12-27_my-first-post")
+      .addToggle((toggle) =>
+        toggle.setValue(settings.renameNotes).onChange(async (value) => {
+          await this.save("renameNotes", value);
+          this.display();
+        })
+      );
+
+    if (settings.renameNotes) {
+      new Setting(containerEl)
+        .setName("Rename pages too")
+        .setDesc("Notes with type: page")
+        .addToggle((toggle) => toggle.setValue(settings.renamePages).onChange((value) => this.save("renamePages", value)));
+    }
+
+    new Setting(containerEl)
+      .setName("Move posts into folders by date")
+      .setDesc("Puts each post in a yyyy/mm folder after publishing. Pages stay where they are.")
+      .addToggle((toggle) =>
+        toggle.setValue(settings.organizeNotes).onChange(async (value) => {
+          await this.save("organizeNotes", value);
+          this.display();
+        })
+      );
+
+    if (settings.organizeNotes) {
+      new Setting(containerEl)
+        .setName("Folder for posts")
+        .setDesc("The yyyy/mm folders go in here. Posts aren't moved while this is blank.")
+        .addText((text) =>
+          text.setPlaceholder("Blog/posts").setValue(settings.organizeFolder).onChange((value) =>
+            this.save("organizeFolder", value.trim() ? normalizePath(value.trim()) : "")
+          )
+        );
+    }
 
     new Setting(containerEl).setName("Photos").setHeading();
 

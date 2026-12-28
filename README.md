@@ -60,6 +60,7 @@ The plugin adds `neato` and `neato_sync` to keep track of the page. Leave those 
 ## Good to know
 
 - `[[Links]]` to notes that are on Neato become real links. Others become plain text.
+- Notes can be renamed after publishing (`2026-12-27_my-first-post`) and moved into `yyyy/mm` folders. Both are off until you turn them on. Publish a folder never renames or moves anything.
 - `%%Comments%%` are left out.
 - Photos that are only in your vault can be uploaded to Neato when you publish. Their links are swapped into the note, and you can choose to have the originals deleted from your vault. Neato takes JPEG, PNG, GIF and WebP up to 40 MB, but not HEIC.
 - Photos that are already online, like ones on your own CDN, are left alone.
