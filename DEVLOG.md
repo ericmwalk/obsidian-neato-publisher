@@ -2,9 +2,9 @@
 
 ---
 
-## v0.1.5 — unreleased (first release)
+## v0.1.5 — 2026-12-28 (first release)
 
-### Release notes (draft, for the GitHub release)
+### Release notes
 > First release. Publish notes to a [Neato](https://neato.pub) site from Obsidian.
 >
 > - Publish or update a note as a post or page, save it as a draft, or schedule it with a future date
