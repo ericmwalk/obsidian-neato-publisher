@@ -260,3 +260,10 @@ export function tidyPath(path: string): string {
 export function defaultPath(page: string): string {
   return tidyPath(page.replace(/\.md$/i, "").replace(/(^|\/)index$/i, ""));
 }
+
+/** The note's file name after publishing: 2026-12-27_the-slug, from its date and its address on the site. */
+export function noteName(path: string, day: string): string {
+  const slug = (path.split("/").filter(Boolean).pop() ?? "").replace(/^\d{4}-\d{2}-\d{2}-(?=.)/, "");
+  const safe = slug.replace(/[\\/:*?"<>|#^[\]]/g, "-");
+  return safe && day ? `${day}_${safe}` : safe;
+}

@@ -16,6 +16,10 @@ export interface NeatoSettings {
   addressFormat: string; // blank lets Neato make the address from the title
   slugWordCount: number; // words from the title (or text) in {slug}; 0 uses the whole title
   skipNestedTags: boolean;
+  renameNotes: boolean; // to 2026-12-27_the-slug.md
+  renamePages: boolean; // pages too
+  organizeNotes: boolean; // into organizeFolder/yyyy/mm
+  organizeFolder: string;
   uploadPhotos: boolean; // without asking first
   deletePhotos: boolean; // from the vault, once they're on Neato
   mastodonMode: MastodonMode;
@@ -36,6 +40,10 @@ export const DEFAULT_SETTINGS: NeatoSettings = {
   addressFormat: "",
   slugWordCount: 5,
   skipNestedTags: false,
+  renameNotes: false,
+  renamePages: false,
+  organizeNotes: false,
+  organizeFolder: "",
   uploadPhotos: false,
   deletePhotos: false,
   mastodonMode: "off",

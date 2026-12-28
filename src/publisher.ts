@@ -1,11 +1,11 @@
-import { App, MarkdownView, moment as obsidianMoment, Notice, parseYaml, stringifyYaml, TFile } from "obsidian";
+import { App, MarkdownView, moment as obsidianMoment, normalizePath, Notice, parseYaml, stringifyYaml, TFile } from "obsidian";
 import { errorMessage } from "./errors";
 import { MastodonPoster, TootDraft } from "./mastodonposter";
 import { MastodonModalResult, MastodonPostModal } from "./mastodonpostmodal";
 import { ask, askDetails, listOf } from "./modals";
 import { FrontMatter, NeatoApi, NeatoFullPage, NeatoLine, NeatoPage, PageChanges, SavedPage } from "./neatoapi";
 import {
-  buildFrontMatter, defaultPath, fillAddress, fingerprint, firstWords, lineChanges, LinkTarget, locationOf,
+  buildFrontMatter, defaultPath, fillAddress, fingerprint, firstWords, lineChanges, LinkTarget, locationOf, noteName,
   parsePageRef, publishedTags, replaceBody, resolveBody, restoreBody, slugify, splitNote, tidyPath,
 } from "./notetext";
 import { fileName, PageIndex } from "./pageindex";
@@ -210,6 +210,7 @@ export class Publisher {
         });
       page = saved.page;
       await this.remember(file, site, page);
+      await this.tidyFile(file);
       if (!draft || wasLive) published = await this.waitForPublish(site, saved.line);
     } finally {
       progress.hide();
@@ -338,6 +339,36 @@ export class Publisher {
       case "canceled": return "Saved to Neato, but the publish was canceled.";
       case "timeout": return "⏳ Saved to Neato, but publishing is taking a while. Check the Builds page on Neato.";
       default: return "Saved to Neato, but it didn't start publishing. Publish your site on Neato to finish.";
+    }
+  }
+
+  /** Renames the note and moves it to its month's folder, for whichever of those are turned on. */
+  private async tidyFile(file: TFile) {
+    try {
+      const { fm } = await this.readNote(file);
+      const isPage = this.isPage(fm);
+      const day = this.dateOf(fm).slice(0, 10);
+      const { renameNotes, renamePages, organizeNotes, organizeFolder } = this.settings;
+
+      let name = file.basename;
+      if (renameNotes && (!isPage || renamePages)) name = noteName(this.pathOf(fm) ?? "", day) || name;
+      let folder = file.parent?.path ?? "/";
+      if (organizeNotes && organizeFolder && !isPage && day) {
+        folder = `${organizeFolder}/${day.slice(0, 4)}/${day.slice(5, 7)}`;
+      }
+
+      // Another note may have the name already. This one could be a -2 from last time.
+      const pathFor = (n: number) => normalizePath(`${folder}/${name}${n > 1 ? `-${n}` : ""}.md`);
+      let n = 1;
+      while (pathFor(n) !== file.path && this.app.vault.getAbstractFileByPath(pathFor(n))) n++;
+      if (pathFor(n) === file.path) return;
+
+      if (!this.app.vault.getAbstractFileByPath(normalizePath(folder))) await this.app.vault.createFolder(normalizePath(folder));
+      await this.app.fileManager.renameFile(file, pathFor(n));
+    } catch (error) {
+      // The page is already on Neato, so this isn't a reason to stop.
+      console.error("Neato Publisher: couldn't rename or move the note", error);
+      new Notice(`The note couldn't be renamed or moved: ${errorMessage(error)}`, 8000);
     }
   }
 
