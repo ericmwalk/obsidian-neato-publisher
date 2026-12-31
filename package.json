@@ -1,6 +1,6 @@
 {
   "name": "obsidian-neato-publisher",
-  "version": "0.1.5",
+  "version": "0.1.15",
   "description": "Publish notes to a Neato site from Obsidian.",
   "main": "main.js",
   "scripts": {

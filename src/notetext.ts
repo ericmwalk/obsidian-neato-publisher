@@ -15,7 +15,7 @@ export function splitNote(content: string): { yaml: string | null; body: string 
 // Sent their own way, or only useful in Obsidian or to another plugin.
 const NOT_SENT = new Set([
   "title", "date", "created", "modified", "uuid", "status", "type", "slug", "address", "tags", "mastodon",
-  "neato", "neato_url", "neato_sync",
+  "neato", "neato_url", "neato_sync", "neato_template", "neato_file",
   "entry", "paste_id", "paste_url", "statuslog", "somepics",
   "aliases", "alias", "cssclass", "cssclasses", "position",
 ]);
@@ -81,6 +81,34 @@ export function fingerprint(page: { front_matter: FrontMatter; body: string }): 
     .sort()
     .map((key) => [key, fm[key]]);
   return hash(JSON.stringify([fields, page.body.trim()]));
+}
+
+/** The same for a template. Line endings and blank lines around it don't count. */
+export function textFingerprint(text: string): string {
+  return hash(text.replace(/\r\n/g, "\n").trim());
+}
+
+const CODE_BLOCK = /^(`{3,})(?:html|php)\b[^\n]*\n([\s\S]*?)\n?^\1[ \t]*\r?$/m;
+
+/** What's in the note's first ```html block, or null. */
+export function codeBlock(text: string): string | null {
+  return text.match(CODE_BLOCK)?.[2].trim() || null;
+}
+
+/** What's in the note's first code block of one language, or null. */
+export function fencedBlock(text: string, language: "php" | "yaml"): string | null {
+  const block = new RegExp(`^(\`{3,})${language}\\b[^\\n]*\\n([\\s\\S]*?)\\n?^\\1[ \\t]*\\r?$`, "m");
+  return text.match(block)?.[2].trim() || null;
+}
+
+/** What's in the note's first code block, whatever its language, or null. */
+export function firstBlock(text: string): string | null {
+  return text.match(/^(`{3,})[^`\n]*\n([\s\S]*?)\n?^\1[ \t]*\r?$/m)?.[2].trim() || null;
+}
+
+export function replaceCodeBlock(content: string, code: string): string {
+  const block = `\`\`\`html\n${code.trim()}\n\`\`\``;
+  return CODE_BLOCK.test(content) ? content.replace(CODE_BLOCK, () => block) : `${content.trimEnd()}\n\n${block}\n`;
 }
 
 // cyrb53: small, fast, and the same on every device. It isn't for security.

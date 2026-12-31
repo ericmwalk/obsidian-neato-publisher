@@ -4,11 +4,14 @@
 
 import { App, ButtonComponent, FuzzySuggestModal, Modal, moment as obsidianMoment, Notice, TFile, TFolder } from "obsidian";
 import { errorMessage } from "./errors";
+import { FilePublisher, isSiteFile } from "./files";
 import { ask, listOf } from "./modals";
-import { NeatoApi, NeatoError, NeatoPage } from "./neatoapi";
+import { NeatoApi, NeatoError, NoBlogError, NeatoPage } from "./neatoapi";
 import { fingerprint, localImages, parsePageRef } from "./notetext";
 import { PageIndex } from "./pageindex";
 import { Note, Publisher } from "./publisher";
+import { isPowerUp } from "./powerups";
+import { isTemplate } from "./templates";
 import { NeatoSettings } from "./types";
 import { textValue } from "./values";
 
@@ -23,6 +26,8 @@ interface Item {
   known: boolean; // the note already says which page it is
   path: string | null;
   day: string;
+  spot: string | null; // where its page should move to
+  spotTaken: boolean; // a run that stopped part way may have left a copy there
 }
 
 interface Skipped {
@@ -32,15 +37,18 @@ interface Skipped {
 
 export interface Plan {
   items: Item[];
+  files: TFile[]; // scripts, stylesheets and the like
   skipped: Skipped[];
   unpublished: number;
   moved: number; // notes that were on another site until now
+  separate: Map<string, number>; // new ones going in a folder of their own
   names: Set<string>; // file names already used on Neato
 }
 
 interface Result {
   created: number;
   updated: number;
+  moved: number;
   same: number;
   skipped: Skipped[];
   needsPublish: boolean;
@@ -49,8 +57,11 @@ interface Result {
 
 export class BulkPublisher {
   private running = false;
+  private files: FilePublisher;
 
-  constructor(private app: App, private settings: NeatoSettings, private api: NeatoApi, private publisher: Publisher) {}
+  constructor(private app: App, private settings: NeatoSettings, private api: NeatoApi, private publisher: Publisher) {
+    this.files = new FilePublisher(app, settings, api, publisher);
+  }
 
   async run() {
     if (this.running) {
@@ -63,7 +74,7 @@ export class BulkPublisher {
     }
     this.running = true;
     try {
-      const folder = await pickFolder(this.app);
+      const folder = await pickFolder(this.app, "Pick a folder to publish. Folders inside it are included.");
       if (folder) await this.publishFolder(folder);
     } catch (error) {
       console.error("Neato Publisher: couldn't publish the folder", error);
@@ -81,15 +92,16 @@ export class BulkPublisher {
     } finally {
       looking.hide();
     }
-    const items = await this.confirm(folder, plan);
-    if (!items) return;
+    const chosen = await this.confirm(folder, plan);
+    if (!chosen) return;
+    const { items, files } = chosen;
 
     const progress = new ProgressModal(this.app);
     progress.open();
     let result: Result;
     let published = "";
     try {
-      result = await this.send(items, plan, progress);
+      result = await this.send(items, plan, progress, files);
       if (result.needsPublish && !result.stopped) {
         progress.say("Publishing your site…");
         const line = await this.api.publishSite(this.settings.site);
@@ -99,7 +111,7 @@ export class BulkPublisher {
     } finally {
       progress.finish();
     }
-    await this.report(result, published, plan.items.length - items.length);
+    await this.report(result, published, plan.items.length + plan.files.length - items.length - files.length);
   }
 
   // ===== Working out what to do =====
@@ -107,7 +119,7 @@ export class BulkPublisher {
   async plan(files: TFile[]): Promise<Plan> {
     const site = this.settings.site;
     const index = new PageIndex(await this.api.pages(site), (created) => moment.unix(created).format("YYYY-MM-DD"));
-    const plan: Plan = { items: [], skipped: [], unpublished: 0, moved: 0, names: index.names };
+    const plan: Plan = { items: [], files: [], skipped: [], unpublished: 0, moved: 0, separate: new Map(), names: index.names };
     const taken = new Map<string, TFile>();
 
     for (const file of files) {
@@ -116,6 +128,18 @@ export class BulkPublisher {
       let date: string;
       try {
         note = await this.publisher.readNote(file);
+        if (isTemplate(note.fm)) {
+          skip("it's a template. Publish it by itself");
+          continue;
+        }
+        if (isPowerUp(note.fm)) {
+          skip("it's a Power-Up. Publish it by itself");
+          continue;
+        }
+        if (isSiteFile(note.fm)) {
+          plan.files.push(file);
+          continue;
+        }
         if (this.publisher.statusOf(note) !== "published") {
           plan.unpublished++;
           continue;
@@ -146,13 +170,19 @@ export class BulkPublisher {
       }
 
       const ref = parsePageRef(note.fm.neato);
-      const known = ref?.site === site;
+      let known = ref?.site === site;
       const day = date.slice(0, 10);
       let page: NeatoPage | null;
       let path: string | null;
       if (ref && known) {
         page = index.byId.get(ref.page) ?? null;
-        path = this.publisher.pathOf(note.fm);
+        path = page?.address ?? this.publisher.pathOf(note.fm);
+        if (!page) {
+          // A run that stopped right after moving it.
+          const moved = this.publisher.separateSpot(note.fm, ref.page, path);
+          page = (moved && index.byId.get(moved)) || null;
+          known = false;
+        }
         if (!page) {
           skip("its page was deleted or renamed on Neato");
           continue;
@@ -170,8 +200,11 @@ export class BulkPublisher {
         continue;
       }
       if (spot) taken.set(spot, file);
-      if (ref && !known) plan.moved++;
-      plan.items.push({ file, page, known, path, day });
+      if (ref && ref.site !== site) plan.moved++;
+      const target = page ? this.publisher.separateSpot(note.fm, page.page, page.address) : null;
+      const separate = page ? "" : this.publisher.separateFolder(note.fm);
+      if (separate) plan.separate.set(separate, (plan.separate.get(separate) ?? 0) + 1);
+      plan.items.push({ file, page, known, path, day, spot: target, spotTaken: target !== null && index.byId.has(target) });
     }
 
     // Notes that aren't linked to a page yet come first, so "first 10" moves on each time. Newest first.
@@ -179,20 +212,25 @@ export class BulkPublisher {
     return plan;
   }
 
-  private async confirm(folder: TFolder, plan: Plan): Promise<Item[] | null> {
-    const { items, skipped, unpublished, moved } = plan;
+  private async confirm(folder: TFolder, plan: Plan): Promise<{ items: Item[]; files: TFile[] } | null> {
+    const { items, files, skipped, unpublished, moved } = plan;
     const site = this.settings.site;
+    const total = items.length + files.length;
     const count = (test: (item: Item) => boolean) => items.filter(test).length;
     const fresh = count((i) => !i.page);
     const matched = count((i) => i.page !== null && !i.known);
     const known = count((i) => i.known);
+    const moving = items.filter((i) => i.spot);
 
     const choice = await ask<"all" | "first">(this.app, `Publish ${folder.name} to ${site}`, (el) => {
-      if (items.length === 0) el.createEl("p", { text: "There's nothing to send from this folder." });
+      if (total === 0) el.createEl("p", { text: "There's nothing to send from this folder." });
       const lines = [
         known ? `${known} already published from here (only the ones that changed are sent)` : "",
         matched ? `${matched} already on your site, to update from your notes` : "",
         fresh ? `${fresh} new` : "",
+        ...[...plan.separate].map(([name, n]) => `${n} of the new ones go in the ${name} folder`),
+        moving.length > 0 ? `${moving.length} to move to the ${moving[0].spot?.split("/")[0]} folder (their addresses stay the same)` : "",
+        files.length > 0 ? `${files.length} script${files.length === 1 ? "" : "s"} or other files (only the ones that changed are sent)` : "",
         unpublished ? `${unpublished} left out because their status isn't published` : "",
       ].filter(Boolean);
       if (lines.length > 0) listOf(el, "What's in this folder:", lines);
@@ -201,42 +239,50 @@ export class BulkPublisher {
         el.createEl("p", { text: "Post address is blank in the settings, so Neato will choose the addresses for the new ones." });
       }
       if (skipped.length > 0) listSkipped(el, `${skipped.length} can't be sent:`, skipped);
-      if (items.length > 0) el.createEl("p", { text: "Nothing is posted to Mastodon. Your site is published once at the end." });
-    }, items.length === 0 ? [] : [
+      if (total > 0) el.createEl("p", { text: "Nothing is posted to Mastodon. Your site is published once at the end." });
+    }, total === 0 ? [] : [
       ...(items.length > TRY_FIRST ? [{ label: `Send ${TRY_FIRST} to try`, value: "first" as const }] : []),
-      { label: `Send all ${items.length}`, value: "all" as const, main: true },
-    ], items.length === 0 ? "Close" : "Cancel");
+      { label: `Send all ${total}`, value: "all" as const, main: true },
+    ], total === 0 ? "Close" : "Cancel");
     if (!choice) return null;
-    return choice === "first" ? items.slice(0, TRY_FIRST) : items;
+    return choice === "first" ? { items: items.slice(0, TRY_FIRST), files: [] } : { items, files };
   }
 
   // ===== Sending =====
 
-  async send(items: Item[], plan: Plan, progress: { say(text: string): void; stopped: boolean }): Promise<Result> {
-    const result: Result = { created: 0, updated: 0, same: 0, skipped: [], needsPublish: false, stopped: null };
+  async send(items: Item[], plan: Plan, progress: { say(text: string): void; stopped: boolean }, files: TFile[] = []): Promise<Result> {
+    const result: Result = { created: 0, updated: 0, moved: 0, same: 0, skipped: [], needsPublish: false, stopped: null };
     // So links between notes work even when the other note is later in the line.
     const paths = new Map<string, string>();
     for (const item of plan.items) if (item.path) paths.set(item.file.path, item.path);
 
+    const jobs = [
+      ...items.map((item) => ({ file: item.file, run: () => this.sendOne(item, paths, plan.names, result) })),
+      ...files.map((file) => ({ file, run: () => this.sendFile(file, result) })),
+    ];
+
     let failures = 0;
-    for (let i = 0; i < items.length; i++) {
+    for (let i = 0; i < jobs.length; i++) {
+      const { file, run } = jobs[i];
       if (progress.stopped) {
         result.stopped = "You stopped it.";
         break;
       }
-      progress.say(`${i + 1} of ${items.length}: ${items[i].file.basename}`);
+      progress.say(`${i + 1} of ${jobs.length}: ${file.basename}`);
       try {
-        await this.withRetry(() => this.sendOne(items[i], paths, plan.names, result), progress);
+        await this.withRetry(run, progress);
         failures = 0;
       } catch (error) {
-        console.error(`Neato Publisher: ${items[i].file.path}`, error);
-        result.skipped.push({ file: items[i].file, why: errorMessage(error) });
-        const refused = error instanceof NeatoError && [401, 403, 429].includes(error.status);
+        console.error(`Neato Publisher: ${file.path}`, error);
+        result.skipped.push({ file, why: errorMessage(error) });
+        const refused = error instanceof NoBlogError || (error instanceof NeatoError && [401, 403, 429].includes(error.status));
         // A problem with one note isn't a reason to stop. A dead connection is.
         const down = !(error instanceof NeatoError) || error.status >= 500;
         failures = down ? failures + 1 : 0;
         if (refused || failures >= 3) {
-          result.stopped = refused ? `Neato turned it away: ${errorMessage(error)}` : "Three notes in a row failed.";
+          if (error instanceof NoBlogError) result.skipped.pop(); // it's about the site, not this note
+          result.stopped = error instanceof NoBlogError ? error.message
+            : refused ? `Neato turned it away: ${errorMessage(error)}` : "Three notes in a row failed.";
           break;
         }
       }
@@ -261,23 +307,46 @@ export class BulkPublisher {
         return;
       }
 
-      const existing = await this.api.page(site, item.page.page);
+      let existing = await this.api.page(site, item.page.page);
       if (!existing) throw new Error("its page isn't on Neato any more");
       const last = textValue(note.fm.neato_sync);
       if (item.known && last && last !== fingerprint(existing)) {
         result.skipped.push({ file: item.file, why: "it was changed on Neato. Publish it by itself to choose which version to keep" });
         return;
       }
+      if (item.spot) {
+        existing = await publisher.movePage(site, existing, item.spot, item.spotTaken);
+        await publisher.remember(item.file, site, existing);
+        result.moved++;
+        result.needsPublish = true;
+      }
       const changes = publisher.changesFor(existing, note, body, false);
       if (publisher.alreadyMatches(existing, changes)) {
         if (!item.known || !last) await publisher.remember(item.file, site, existing);
         if (existing.status !== "live") result.needsPublish = true; // saved by a run that didn't finish
-        result.same++;
+        if (!item.spot) result.same++;
         return;
       }
       const saved = await this.api.changePage(site, existing.page, { ...changes, hash: existing.hash });
       await publisher.remember(item.file, site, saved.page);
-      result.updated++;
+      if (!item.spot) result.updated++;
+      result.needsPublish = true;
+    } finally {
+      release();
+    }
+  }
+
+  private async sendFile(file: TFile, result: Result) {
+    const release = this.publisher.hold(file);
+    if (!release) throw new Error("it's being published by itself right now");
+    try {
+      const outcome = await this.files.sendQuietly(file, await this.publisher.readNote(file));
+      if (typeof outcome === "object") {
+        result.skipped.push({ file, why: outcome.skipped });
+        return;
+      }
+      result[outcome]++;
+      // Neato doesn't say whether a file is live, and a run that stopped early may have left it saved but not published.
       result.needsPublish = true;
     } finally {
       release();
@@ -298,10 +367,10 @@ export class BulkPublisher {
   }
 
   private async report(result: Result, publishProblem: string, left: number) {
-    const { created, updated, same, skipped, stopped, needsPublish } = result;
+    const { created, updated, moved, same, skipped, stopped, needsPublish } = result;
     await ask(this.app, stopped ? "Stopped early" : "Folder published", (el) => {
       if (stopped) el.createEl("p", { text: stopped });
-      listOf(el, "What happened:", [`${created} new`, `${updated} updated`, `${same} already up to date`]);
+      listOf(el, "What happened:", [`${created} new`, ...(moved ? [`${moved} moved to their own folder`] : []), `${updated} updated`, `${same} already up to date`]);
       if (publishProblem) el.createEl("p", { text: publishProblem });
       if (stopped && needsPublish) {
         el.createEl("p", { text: "What was sent is saved on Neato, but isn't on your site yet. Run this folder again to carry on." });
@@ -325,14 +394,14 @@ export function notesIn(folder: TFolder): TFile[] {
   );
 }
 
-function pickFolder(app: App): Promise<TFolder | null> {
-  return new Promise((resolve) => new FolderPicker(app, resolve).open());
+export function pickFolder(app: App, hint: string): Promise<TFolder | null> {
+  return new Promise((resolve) => new FolderPicker(app, hint, resolve).open());
 }
 
 class FolderPicker extends FuzzySuggestModal<TFolder> {
-  constructor(app: App, private done: (folder: TFolder | null) => void) {
+  constructor(app: App, hint: string, private done: (folder: TFolder | null) => void) {
     super(app);
-    this.setPlaceholder("Pick a folder to publish. Folders inside it are included.");
+    this.setPlaceholder(hint);
   }
 
   getItems(): TFolder[] {

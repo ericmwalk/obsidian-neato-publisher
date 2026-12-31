@@ -1,5 +1,6 @@
 import { App, MarkdownView, moment as obsidianMoment, normalizePath, Notice, parseYaml, stringifyYaml, TFile } from "obsidian";
 import { errorMessage } from "./errors";
+import { FilePublisher, isSiteFile } from "./files";
 import { MastodonPoster, TootDraft } from "./mastodonposter";
 import { MastodonModalResult, MastodonPostModal } from "./mastodonpostmodal";
 import { ask, askDetails, listOf } from "./modals";
@@ -10,6 +11,8 @@ import {
 } from "./notetext";
 import { fileName, PageIndex } from "./pageindex";
 import { PhotoUploader } from "./photos";
+import { isPowerUp, PowerUpPublisher } from "./powerups";
+import { isTemplate, TemplatePublisher } from "./templates";
 import { NeatoSettings } from "./types";
 import { textValue } from "./values";
 
@@ -23,11 +26,19 @@ export interface Note {
   body: string;
 }
 
+export interface StatusOptions {
+  toot: boolean; // without the window: the status window already asked
+  keepPlace: boolean; // don't file the note with the posts
+}
+
 type PublishResult = NeatoLine["status"] | "timeout" | "not-started";
 
 export class Publisher {
   readonly mastodon: MastodonPoster;
   private photos: PhotoUploader;
+  private templates: TemplatePublisher;
+  private powerUps: PowerUpPublisher;
+  private files: FilePublisher;
   // Notes being sent right now, so a second tap can't make a second page or toot.
   private busy = new Set<TFile>();
 
@@ -39,12 +50,32 @@ export class Publisher {
   ) {
     this.mastodon = new MastodonPoster(settings);
     this.photos = new PhotoUploader(app, settings, api);
+    this.templates = new TemplatePublisher(app, settings, api, this);
+    this.powerUps = new PowerUpPublisher(app, settings, api, this);
+    this.files = new FilePublisher(app, settings, api, this);
   }
 
   // ===== Commands =====
 
   publish(file: TFile): Promise<void> {
-    return this.exclusive(file, "Couldn't publish", () => this.publishNote(file));
+    return this.exclusive(file, "Couldn't publish", async () => {
+      await this.publishNote(file);
+    });
+  }
+
+  /**
+   * Publishes a status that OMG.lol Publisher made a note for. Gives back its link: the toot,
+   * or the post when there isn't one. Null means it isn't on Neato (and a notice said why).
+   */
+  async publishStatus(file: TFile, options: StatusOptions): Promise<{ link: string } | null> {
+    let link: string | null = null;
+    await this.exclusive(file, "Couldn't publish to Neato", async () => {
+      const page = await this.publishNote(file, options);
+      if (!page) return;
+      const toot = textValue((await this.readNote(file)).fm.mastodon).trim();
+      link = /^https?:\/\//.test(toot) ? toot : page.url ?? null;
+    });
+    return link ? { link } : null;
   }
 
   delete(file: TFile): Promise<void> {
@@ -54,6 +85,7 @@ export class Publisher {
   pull(file: TFile): Promise<void> {
     return this.exclusive(file, "Couldn't get the page", async () => {
       const note = await this.readNote(file);
+      if (isTemplate(note.fm)) return this.templates.pull(file, note);
       const ref = parsePageRef(note.fm.neato);
       const page = ref && (await this.api.page(ref.site, ref.page));
       if (!ref || !page) new Notice(ref ? "This page isn't on Neato any more." : "This note isn't on Neato.");
@@ -82,6 +114,8 @@ export class Publisher {
   /** The note's address on the web, if it has been published from here. */
   urlFor(file: TFile): string | null {
     const fm = this.app.metadataCache.getFileCache(file)?.frontmatter;
+    const own = isSiteFile(fm) ? this.files.whereIs(fm) : null;
+    if (own?.from) return `${this.domainOf(own.from)}/${own.path}`;
     const ref = parsePageRef(fm?.neato);
     const path = fm && this.pathOf(fm);
     return ref && path ? this.domainOf(ref.site) + path : null;
@@ -92,11 +126,42 @@ export class Publisher {
     return (site === this.settings.site && this.settings.siteUrl) || `https://${site}.neato.town`;
   }
 
-  /** The note's path on its site: its location, or where Neato puts the file by itself. */
+  /** The note's path on its site: its location, its date and slug, or where Neato puts the file by itself. */
   pathOf(fm: FrontMatter): string | null {
     const ref = parsePageRef(fm.neato);
     if (!ref) return null;
-    return locationOf(fm) || defaultPath(ref.page);
+    return locationOf(fm) || this.slugPath(fm, textValue(fm.slug).trim()) || defaultPath(ref.page);
+  }
+
+  /** Where Post address puts a slug, or "" when it can't say. */
+  private slugPath(fm: FrontMatter, slug: string): string {
+    if (!slug) return "";
+    if (this.isPage(fm)) return fillAddress("/{slug}/", slug, "");
+    const format = this.settings.addressFormat.trim();
+    try {
+      const date = this.dateOf(fm);
+      return format.includes("{slug}") && date ? fillAddress(format, slug, date) : "";
+    } catch {
+      return ""; // a date we can't read
+    }
+  }
+
+  /**
+   * Keeps slug and location in line with the page's real address. The slug is shared with
+   * other places a note is published, so location is only for an address the slug can't explain.
+   */
+  private rememberAddress(fm: FrontMatter, address: string) {
+    if (!this.isPage(fm)) {
+      const slug = address.split("/").filter(Boolean).pop() ?? "";
+      // A weblog.lol post (entry) without a slug has one there we don't know. Ours could move it.
+      if (!textValue(fm.slug).trim() && !textValue(fm.entry).trim() && this.slugPath(fm, slug) === address) fm.slug = slug;
+      if (locationOf(fm) && this.slugPath(fm, textValue(fm.slug).trim()) === address) delete fm.location;
+    }
+    if (this.pathOf(fm) !== address) fm.location = address;
+  }
+
+  isTemplate(file: TFile): boolean {
+    return isTemplate(this.app.metadataCache.getFileCache(file)?.frontmatter);
   }
 
   isOnNeato(file: TFile): boolean {
@@ -128,7 +193,8 @@ export class Publisher {
 
   // ===== Publishing =====
 
-  private async publishNote(file: TFile) {
+  /** Gives back the page when it was sent. With `status`, the toot goes out without its window. */
+  private async publishNote(file: TFile, status?: StatusOptions): Promise<NeatoFullPage | void> {
     const site = this.settings.site;
     if (!this.settings.apiKey || !site) {
       new Notice("Add your Neato API key and pick a site in the plugin settings first.");
@@ -136,6 +202,9 @@ export class Publisher {
     }
 
     let note = await this.readNote(file);
+    if (isTemplate(note.fm)) return this.templates.publish(file, note);
+    if (isPowerUp(note.fm)) return this.powerUps.publish(file, note);
+    if (isSiteFile(note.fm)) return this.files.publish(file, note);
     if (!["published", "draft"].includes(this.statusOf(note))) {
       if (!(await this.fillInDetails(file, note))) return;
       note = await this.readNote(file);
@@ -201,16 +270,21 @@ export class Publisher {
     // A draft only needs a publish when it has to come off the site.
     const wasLive = existing?.status === "live" || existing?.status === "edited";
     try {
+      const spot = existing && this.separateSpot(note.fm, existing.page, existing.address);
+      if (existing && spot) {
+        existing = await this.movePage(site, existing, spot, (await this.api.page(site, spot)) !== null);
+        await this.remember(file, site, existing);
+      }
       const saved = existing
         ? await this.api.changePage(site, existing.page, {
           ...this.changesFor(existing, note, body, draft), hash: existing.hash, publish: !draft || wasLive,
         })
         : await this.createPage(file, site, note, body, draft, {
-          publish: !draft, share: this.settings.mastodonMode === "neato" && this.mayToot(note.fm), names,
+          publish: !draft, share: this.settings.mastodonMode === "neato" && (status?.toot ?? true) && this.mayToot(note.fm), names,
         });
       page = saved.page;
       await this.remember(file, site, page);
-      await this.tidyFile(file);
+      await this.tidyFile(file, status?.keepPlace);
       if (!draft || wasLive) published = await this.waitForPublish(site, saved.line);
     } finally {
       progress.hide();
@@ -218,7 +292,7 @@ export class Publisher {
 
     if (published && published !== "success") {
       new Notice(this.publishProblem(published), 12000);
-      return;
+      return page;
     }
 
     const waiting = this.scheduledFor(note.fm);
@@ -226,7 +300,11 @@ export class Publisher {
     else if (waiting) new Notice(`🗓️ Scheduled. Neato puts it up ${waiting}.`);
     else new Notice(wasLive ? "🔁 Updated on Neato." : "✅ Published to Neato.");
 
-    if (!draft && !waiting && this.shouldOfferToot(note.fm, page)) await this.offerToot(file, note, page);
+    if (!draft && !waiting && this.shouldOfferToot(note.fm, page)) {
+      if (!status) await this.offerToot(file, note, page);
+      else if (status.toot) await this.sendToot(file, note, page);
+    }
+    return page;
   }
 
   async createPage(
@@ -254,25 +332,34 @@ export class Publisher {
     // (or none) is put back before it goes live.
     const name = title || this.untitledName(body) || moment(date).format("YYYY-MM-DD HHmm");
     const address = this.addressFor(note.fm, name, date, isPage);
+    // Neato puts a post's address inside the blog's folder, so that only decides where the file goes.
+    // Its location is what decides where it is on the web.
+    if (address) front.location = tidyPath(address);
+    // Outside the blog's folder it's a page to Neato, so it stays out of post lists and keeps this address.
+    const folder = this.separateFolder(note.fm);
+    const place = folder ? `/${folder}${address || `/${slugify(name)}/`}`
+      : isPage ? address : address.replace(/^\/blog(?=\/.)/, "");
     const clash = then.names.has(slugify(name));
     const usual = Boolean(title) && !clash;
     const type = textValue(note.fm.type).trim();
     const saved = await this.api.createPage(site, {
-      type: isPage ? "page" : type.includes(".") ? type : "blog.post",
+      type: isPage || folder ? "page" : type.includes(".") ? type : "blog.post",
       title: clash ? `${name} ${moment(date).format("YYYY-MM-DD HHmm")}` : name,
       body,
       front_matter: front,
       draft: usual ? draft : true,
       publish: usual && then.publish,
-      ...(address ? { address } : {}),
+      ...(place ? { address: place } : {}),
     });
     then.names.add(fileName(saved.page.page));
-    if (usual) return saved;
+    const moved = Boolean(address && saved.page.address) && tidyPath(saved.page.address ?? "") !== tidyPath(address);
+    if (usual && !moved) return saved;
 
     // Saved right away: if the next step fails, trying again updates this page instead of making another.
     await this.remember(file, site, saved.page);
     return this.api.changePage(site, saved.page.page, {
-      ...(title ? { title } : { front_matter: { title: null } }),
+      ...(title ? { title } : {}),
+      front_matter: { ...(title ? {} : { title: null }), ...(moved ? { location: tidyPath(address) } : {}) },
       draft,
       hash: saved.page.hash,
       publish: then.publish,
@@ -292,6 +379,11 @@ export class Publisher {
     // Only sent when it moves the page.
     if (existing.address && front.location === tidyPath(existing.address)) delete front.location;
     if (!title && onNeato.has("title")) front.title = null;
+    // Neato marks a new blog post with type: post, which makes it a post in any folder.
+    if (this.separateFolder(note.fm)) {
+      const key = Object.keys(existing.front_matter).find((k) => k.toLowerCase() === "type");
+      if (key && textValue(existing.front_matter[key]).trim().toLowerCase() === "post") front[key] = null;
+    }
 
     return { ...(title ? { title } : {}), body, front_matter: front, draft };
   }
@@ -343,7 +435,7 @@ export class Publisher {
   }
 
   /** Renames the note and moves it to its month's folder, for whichever of those are turned on. */
-  private async tidyFile(file: TFile) {
+  private async tidyFile(file: TFile, keepPlace = false) {
     try {
       const { fm } = await this.readNote(file);
       const isPage = this.isPage(fm);
@@ -353,7 +445,9 @@ export class Publisher {
       let name = file.basename;
       if (renameNotes && (!isPage || renamePages)) name = noteName(this.pathOf(fm) ?? "", day) || name;
       let folder = file.parent?.path ?? "/";
-      if (organizeNotes && organizeFolder && !isPage && day) {
+      // Notes with the tag for posts outside the blog stay where they are, and so do statuses
+      // from OMG.lol Publisher (statuslog is their link on status.lol).
+      if (organizeNotes && organizeFolder && !isPage && !keepPlace && day && !textValue(fm.statuslog) && !this.separateFolder(fm)) {
         folder = `${organizeFolder}/${day.slice(0, 4)}/${day.slice(5, 7)}`;
       }
 
@@ -622,9 +716,34 @@ export class Publisher {
 
   /** Shows the toot to edit. The toot's link is saved in the note and on the page as mastodon:. */
   private async offerToot(file: TFile, note: Note, page: NeatoFullPage) {
-    const site = parsePageRef((await this.readNote(file)).fm.neato)?.site ?? this.settings.site;
+    const draft = await this.draftToot(file, note, page);
+    const result = await new Promise<MastodonModalResult>((resolve) => {
+      new MastodonPostModal(this.app, this.mastodon, draft, resolve).open();
+    });
+    if (result === null) return;
+    if (result === "skip") {
+      await this.updateNote(file, (fm) => (fm.mastodon = "skip"));
+      return;
+    }
+    await this.saveToot(file, page, result.url);
+  }
+
+  /** Posts the toot as it is, for a status that was already approved. */
+  private async sendToot(file: TFile, note: Note, page: NeatoFullPage) {
+    let url: string;
+    try {
+      url = await this.mastodon.post(await this.draftToot(file, note, page), `${page.page}-${Date.now()}`);
+    } catch (error) {
+      console.error("Neato Publisher: couldn't post the status to Mastodon", error);
+      new Notice(`❌ It's on Neato, but Mastodon failed: ${errorMessage(error)}. Use "Post this note to Mastodon" to try again.`, 10000);
+      return;
+    }
+    await this.saveToot(file, page, url);
+  }
+
+  private async draftToot(file: TFile, note: Note, page: NeatoFullPage): Promise<TootDraft> {
     const { text: body } = this.resolveLinks(note.body, file, true);
-    const draft: TootDraft = {
+    return {
       text: await this.mastodon.renderToot({
         title: textValue(note.fm.title),
         link: page.url ?? "",
@@ -634,21 +753,16 @@ export class Publisher {
       images: this.mastodon.findImages(body),
       visibility: this.settings.mastodonVisibility,
     };
-    const result = await new Promise<MastodonModalResult>((resolve) => {
-      new MastodonPostModal(this.app, this.mastodon, draft, resolve).open();
-    });
-    if (result === null) return;
-    if (result === "skip") {
-      await this.updateNote(file, (fm) => (fm.mastodon = "skip"));
-      return;
-    }
+  }
 
-    await this.updateNote(file, (fm) => (fm.mastodon = result.url));
+  private async saveToot(file: TFile, page: NeatoFullPage, url: string) {
+    const site = parsePageRef((await this.readNote(file)).fm.neato)?.site ?? this.settings.site;
+    await this.updateNote(file, (fm) => (fm.mastodon = url));
     try {
       const now = await this.api.page(site, page.page);
       if (!now) throw new Error("The page isn't on Neato any more.");
       const saved = await this.api.changePage(site, page.page, {
-        front_matter: { mastodon: result.url },
+        front_matter: { mastodon: url },
         hash: now.hash,
         publish: true,
       });
@@ -680,7 +794,7 @@ export class Publisher {
     return { fm: fm && typeof fm === "object" && !Array.isArray(fm) ? (fm as FrontMatter) : {}, body };
   }
 
-  private async updateNote(file: TFile, change: (fm: FrontMatter) => void) {
+  async updateNote(file: TFile, change: (fm: FrontMatter) => void) {
     try {
       await this.app.fileManager.processFrontMatter(file, change);
     } catch {
@@ -697,8 +811,7 @@ export class Publisher {
   async remember(file: TFile, site: string, page: NeatoFullPage) {
     await this.updateNote(file, (fm) => {
       fm.neato = `${site}/${page.page}`;
-      // Only written when it isn't where the file would go anyway.
-      if (page.address && this.pathOf(fm) !== tidyPath(page.address)) fm.location = tidyPath(page.address);
+      if (page.address) this.rememberAddress(fm, tidyPath(page.address));
       delete fm.neato_url; // from before 0.1.1
       fm.neato_sync = fingerprint(page);
     });
@@ -735,13 +848,51 @@ export class Publisher {
     return textValue(note.fm.status).trim().toLowerCase();
   }
 
+  /** Where a page belongs when its note's tag has a folder of its own and the page isn't in it yet. */
+  separateSpot(fm: FrontMatter, page: string, address: string | null): string | null {
+    const folder = this.separateFolder(fm);
+    if (!folder || !address || page.startsWith(`${folder}/`)) return null;
+    return `${folder}${tidyPath(address).replace(/\/+$/, "")}.md`;
+  }
+
+  /**
+   * Moves a page's file to another folder and keeps its address. The old file only goes once the
+   * new one is there and has the same address, so stopping part way never loses a page.
+   */
+  async movePage(site: string, page: NeatoFullPage, spot: string, taken: boolean): Promise<NeatoFullPage> {
+    if (taken && (await this.api.page(site, spot))?.content !== page.content) {
+      throw new Error(`there's already a different page at ${spot}`);
+    }
+    if (!page.content) throw new Error("Neato didn't send the whole page, so it wasn't moved");
+    await this.api.saveFile(site, `content/${spot}`, page.content);
+    let copy = await this.api.page(site, spot);
+    const address = tidyPath(page.address ?? "");
+    if (copy && tidyPath(copy.address ?? "") !== address) {
+      copy = (await this.api.changePage(site, spot, { front_matter: { location: address }, hash: copy.hash })).page;
+    }
+    if (!copy || copy.body.trim() !== page.body.trim() || tidyPath(copy.address ?? "") !== address) {
+      throw new Error(`it couldn't be moved to ${spot}. The old page is still there`);
+    }
+    await this.api.deletePage(site, page.page);
+    return copy;
+  }
+
+  /** The folder on Neato for posts with the tag from the settings, or "" for the blog's. */
+  separateFolder(fm: FrontMatter): string {
+    const tag = this.settings.separateTag.trim().replace(/^#/, "").toLowerCase();
+    const folder = this.settings.separateFolder.trim().split("/").map((part) => slugify(part)).filter(Boolean).join("/");
+    return tag && !this.isPage(fm) && publishedTags(fm.tags, false).some((t) => t.toLowerCase() === tag) ? folder : "";
+  }
+
   private isPage(fm: FrontMatter): boolean {
     return textValue(fm.type).trim().toLowerCase() === "page";
   }
 
   /** The note's date the way Neato writes it, in this device's time. */
   dateOf(fm: FrontMatter): string {
-    const text = textValue(fm.date).trim().replace(/\s+/g, " ");
+    // Obsidian treats Date and date as the same property, so a note can have either.
+    const key = "date" in fm ? "date" : Object.keys(fm).find((k) => k.toLowerCase() === "date") ?? "date";
+    const text = textValue(fm[key]).trim().replace(/\s+/g, " ");
     if (!text) return "";
     const date = moment(text, [moment.ISO_8601, "YYYY-MM-DD H:mm", "YYYY-MM-DD H:mm:ss", "YYYY-MM-DD h:mm A"], true);
     if (!date.isValid()) throw new Error(`"${text}" isn't a date Neato can read. Try 2026-12-27 or 2026-12-27 09:00`);

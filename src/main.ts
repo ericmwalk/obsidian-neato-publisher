@@ -1,7 +1,7 @@
 import { Notice, Plugin, TFile } from "obsidian";
 import { BulkPublisher } from "./bulk";
 import { NeatoApi } from "./neatoapi";
-import { Publisher } from "./publisher";
+import { Publisher, StatusOptions } from "./publisher";
 import { NeatoSettingTab } from "./settingstab";
 import { DEFAULT_SETTINGS, NeatoSettings } from "./types";
 
@@ -9,6 +9,16 @@ export default class NeatoPublisherPlugin extends Plugin {
   settings!: NeatoSettings;
   api!: NeatoApi;
   publisher!: Publisher;
+
+  /** What OMG.lol Publisher uses to put a status on Neato too. Keep it working for older versions of that plugin. */
+  readonly statuses = {
+    /** Why it can't publish right now, or null when it can. */
+    problem: () => (this.settings.apiKey && this.settings.site ? null : "Add your Neato API key and pick a site in Neato Publisher's settings."),
+    /** Whether statuses can go to Mastodon from here. */
+    sharesToMastodon: () =>
+      this.settings.mastodonMode === "neato" || (this.settings.mastodonMode === "own" && this.publisher.mastodon.isConfigured),
+    publish: (file: TFile, options: StatusOptions) => this.publisher.publishStatus(file, options),
+  };
 
   async onload() {
     this.settings = Object.assign({}, DEFAULT_SETTINGS, (await this.loadData()) as Partial<NeatoSettings> | null);
@@ -22,7 +32,7 @@ export default class NeatoPublisherPlugin extends Plugin {
     });
 
     this.addNoteCommand("publish", "Publish or update this note", () => true, (file) => this.publisher.publish(file));
-    this.addNoteCommand("pull", "Get this note's changes from Neato", (file) => this.publisher.isOnNeato(file), (file) =>
+    this.addNoteCommand("pull", "Get this note's changes from Neato", (file) => this.publisher.isOnNeato(file) || this.publisher.isTemplate(file), (file) =>
       this.publisher.pull(file)
     );
     this.addNoteCommand("delete", "Delete this note's page from Neato", (file) => this.publisher.isOnNeato(file), (file) =>
@@ -40,6 +50,12 @@ export default class NeatoPublisherPlugin extends Plugin {
     this.addCommand({ id: "publish-folder", name: "Publish a folder", callback: () => void bulk.run() });
 
     this.addSettingTab(new NeatoSettingTab(this.app, this));
+  }
+
+  /** Settings changed on another device and synced here while Obsidian was open. */
+  async onExternalSettingsChange() {
+    // Everything holds on to the same settings object, so it's filled in again, not replaced.
+    Object.assign(this.settings, DEFAULT_SETTINGS, (await this.loadData()) as Partial<NeatoSettings> | null);
   }
 
   async saveSettings() {

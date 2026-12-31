@@ -16,6 +16,8 @@ export interface NeatoSettings {
   addressFormat: string; // blank lets Neato make the address from the title
   slugWordCount: number; // words from the title (or text) in {slug}; 0 uses the whole title
   skipNestedTags: boolean;
+  separateTag: string; // posts with this tag go in separateFolder instead of the blog
+  separateFolder: string;
   renameNotes: boolean; // to 2026-12-27_the-slug.md
   renamePages: boolean; // pages too
   organizeNotes: boolean; // into organizeFolder/yyyy/mm
@@ -40,6 +42,8 @@ export const DEFAULT_SETTINGS: NeatoSettings = {
   addressFormat: "",
   slugWordCount: 5,
   skipNestedTags: false,
+  separateTag: "",
+  separateFolder: "",
   renameNotes: false,
   renamePages: false,
   organizeNotes: false,

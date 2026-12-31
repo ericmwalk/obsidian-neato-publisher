@@ -21,6 +21,7 @@ export interface NeatoPage {
 export interface NeatoFullPage extends NeatoPage {
   front_matter: FrontMatter;
   body: string;
+  content: string; // the whole file
   hash: string;
 }
 
@@ -64,9 +65,26 @@ export interface SavedPage {
   line?: NeatoLine;
 }
 
+export interface NeatoTemplate {
+  template: string; // post.html
+  content: string;
+  hash: string;
+}
+
+export interface NeatoFile {
+  content: string;
+  hash: string;
+}
+
 export class NeatoError extends Error {
   constructor(message: string, public status: number) {
     super(message);
+  }
+}
+
+export class NoBlogError extends NeatoError {
+  constructor(status: number) {
+    super("This site can't take blog posts yet. On Neato, open the site's Power-Ups page, turn on Blog, then try again.", status);
   }
 }
 
@@ -111,6 +129,44 @@ export class NeatoApi {
     await this.request("DELETE", pagePath(site, page));
   }
 
+  /** The template, or null when the site doesn't have it. */
+  async template(site: string, name: string): Promise<NeatoTemplate | null> {
+    try {
+      return (await this.request<{ template: NeatoTemplate }>("GET", templatePath(site, name))).template;
+    } catch (error) {
+      if (error instanceof NeatoError && error.status === 404) return null;
+      throw error;
+    }
+  }
+
+  async createTemplate(site: string, name: string, content: string): Promise<{ template: string }> {
+    return (await this.request<{ template: { template: string } }>(
+      "POST", `/sites/${encodeURIComponent(site)}/templates`, { name, content }
+    )).template;
+  }
+
+  async saveTemplate(site: string, name: string, content: string, hash: string): Promise<void> {
+    await this.request("PUT", templatePath(site, name), { content, hash });
+  }
+
+  /** A text file on the site, or null when it isn't there. */
+  async file(site: string, path: string): Promise<NeatoFile | null> {
+    try {
+      return (await this.request<{ file: NeatoFile }>("GET", filePath(site, path))).file;
+    } catch (error) {
+      if (error instanceof NeatoError && error.status === 404) return null;
+      throw error;
+    }
+  }
+
+  async saveFile(site: string, path: string, content: string, hash?: string): Promise<void> {
+    await this.request("PUT", filePath(site, path), { content, ...(hash ? { hash } : {}) });
+  }
+
+  async deleteFile(site: string, path: string): Promise<void> {
+    await this.request("DELETE", filePath(site, path));
+  }
+
   /** Uploads a photo to the site's Media and gives its web address. */
   async uploadPhoto(site: string, name: string, type: string, data: ArrayBuffer): Promise<string> {
     const path = `/sites/${encodeURIComponent(site)}/media?name=${encodeURIComponent(name)}`;
@@ -148,10 +204,19 @@ export class NeatoApi {
     }
     if (resp.status >= 400 || !json) {
       const said = typeof json?.error === "string" ? json.error : "";
+      if (/content type called blog/i.test(said)) throw new NoBlogError(resp.status);
       throw new NeatoError(said || `Neato answered with an error (${resp.status}).`, resp.status);
     }
     return json as unknown as T;
   }
+}
+
+function filePath(site: string, path: string): string {
+  return `/sites/${encodeURIComponent(site)}/files/${path.split("/").map(encodeURIComponent).join("/")}`;
+}
+
+function templatePath(site: string, name: string): string {
+  return `/sites/${encodeURIComponent(site)}/templates/${name.split("/").map(encodeURIComponent).join("/")}`;
 }
 
 // Slashes in a page's path go into the URL as they are.

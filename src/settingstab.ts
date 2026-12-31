@@ -1,4 +1,5 @@
 import { App, normalizePath, Notice, PluginSettingTab, Setting } from "obsidian";
+import { pickFolder } from "./bulk";
 import { errorMessage } from "./errors";
 import type NeatoPublisherPlugin from "./main";
 import { MastodonMode, MastodonVisibility, NeatoSettings } from "./types";
@@ -8,12 +9,23 @@ export class NeatoSettingTab extends PluginSettingTab {
     super(app, plugin);
   }
 
+  /** Shows the settings again after one that adds or hides others, without losing your place. */
+  private redraw() {
+    // Which of these scrolls depends on the device.
+    const places: [HTMLElement, number][] = [];
+    for (let el: HTMLElement | null = this.containerEl; el; el = el.parentElement) {
+      if (el.scrollTop > 0) places.push([el, el.scrollTop]);
+    }
+    this.display();
+    for (const [el, top] of places) el.scrollTop = top;
+  }
+
   display(): void {
     const { containerEl } = this;
     const { settings } = this.plugin;
     containerEl.empty();
 
-    this.secret(containerEl, "API key", "Make one at neato.pub/keys. Content is the right level for this plugin.", "neato_...", "apiKey")
+    this.secret(containerEl, "API key", "Make one at neato.pub/keys. Content is the right level for this plugin. Only sending Power-Ups needs Full access.", "neato_...", "apiKey")
       .addButton((button) =>
         button.setButtonText("Check").onClick(async () => {
           button.setDisabled(true);
@@ -22,7 +34,7 @@ export class NeatoSettingTab extends PluginSettingTab {
           } catch (error) {
             new Notice(`❌ ${errorMessage(error)}`, 8000);
           }
-          this.display();
+          this.redraw();
         })
       );
 
@@ -60,6 +72,15 @@ export class NeatoSettingTab extends PluginSettingTab {
       .setDesc("Tags like Dogs/Lainey stay in your notes and aren't sent to Neato")
       .addToggle((toggle) => toggle.setValue(settings.skipNestedTags).onChange((value) => this.save("skipNestedTags", value)));
 
+    new Setting(containerEl).setName("Posts outside your blog").setHeading();
+
+    this.text(
+      containerEl, "Tag",
+      "Posts with this tag go in a folder of their own on Neato, so they stay out of your post lists and feed. Their addresses don't change. Only new posts use it.",
+      "Status", "separateTag"
+    );
+    this.text(containerEl, "Folder on Neato", "Both have to be filled in", "status", "separateFolder");
+
     new Setting(containerEl).setName("Your notes").setHeading();
 
     new Setting(containerEl)
@@ -68,7 +89,7 @@ export class NeatoSettingTab extends PluginSettingTab {
       .addToggle((toggle) =>
         toggle.setValue(settings.renameNotes).onChange(async (value) => {
           await this.save("renameNotes", value);
-          this.display();
+          this.redraw();
         })
       );
 
@@ -85,7 +106,7 @@ export class NeatoSettingTab extends PluginSettingTab {
       .addToggle((toggle) =>
         toggle.setValue(settings.organizeNotes).onChange(async (value) => {
           await this.save("organizeNotes", value);
-          this.display();
+          this.redraw();
         })
       );
 
@@ -97,6 +118,14 @@ export class NeatoSettingTab extends PluginSettingTab {
           text.setPlaceholder("Blog/posts").setValue(settings.organizeFolder).onChange((value) =>
             this.save("organizeFolder", value.trim() ? normalizePath(value.trim()) : "")
           )
+        )
+        .addButton((button) =>
+          button.setButtonText("Choose").onClick(async () => {
+            const folder = await pickFolder(this.app, "Pick the folder your posts go in");
+            if (!folder) return;
+            await this.save("organizeFolder", folder.path);
+            this.redraw();
+          })
         );
     }
 
@@ -132,7 +161,7 @@ export class NeatoSettingTab extends PluginSettingTab {
             // Without a cutoff, editing any old post would offer to share it.
             if (value !== "off" && !settings.mastodonSince) settings.mastodonSince = window.moment().format("YYYY-MM-DD");
             await this.plugin.saveSettings();
-            this.display();
+            this.redraw();
           })
       );
 
@@ -217,7 +246,7 @@ export class NeatoSettingTab extends PluginSettingTab {
     await this.plugin.saveSettings();
   }
 
-  private text(el: HTMLElement, name: string, desc: string, placeholder: string, key: "addressFormat" | "mastodonInstance"): Setting {
+  private text(el: HTMLElement, name: string, desc: string, placeholder: string, key: "addressFormat" | "mastodonInstance" | "separateTag" | "separateFolder"): Setting {
     return new Setting(el).setName(name).setDesc(desc).addText((text) =>
       text.setPlaceholder(placeholder).setValue(this.plugin.settings[key]).onChange((value) => this.save(key, value.trim()))
     );
